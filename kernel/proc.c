@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "pinfo.h"
 
 struct cpu cpus[NCPU];
 
@@ -668,6 +669,81 @@ either_copyin(void *dst, int user_src, uint64 src, uint64 len)
     memmove(dst, (char *)src, len);
     return 0;
   }
+}
+
+// ps (user/ps.c) turns pinfo.state back into text using the numeric
+// values of enum procstate, so keep the two in sync.
+_Static_assert(UNUSED == 0 && USED == 1 && SLEEPING == 2 && RUNNABLE == 3 &&
+                 RUNNING == 4 && ZOMBIE == 5,
+               "enum procstate changed: update user/ps.c state names");
+
+// The snapshot is staged in one kalloc()ed page (the kernel stack is only
+// one page, too small for a stack array). If struct pinfo grows so that
+// all NPROC records no longer fit, kgetprocs() must copy out in chunks.
+_Static_assert(NPROC * sizeof(struct pinfo) <= PGSIZE,
+               "pinfo snapshot no longer fits in one page");
+
+// Implementation of the getprocs system call.
+// Copy a struct pinfo for each in-use (not UNUSED) process, in process
+// table order, to the user buffer at addr, at most max records.
+// Returns the number of records copied, or -1 if the arguments are
+// invalid (max < 0, null buffer, unusable user buffer, out of memory).
+// max == 0 is valid and copies nothing.
+int
+kgetprocs(uint64 addr, int max)
+{
+  struct proc *p = myproc();
+  struct proc *pp;
+  struct pinfo *info;
+  int n = 0;
+
+  if (max < 0)
+    return -1;
+  if (max == 0)
+    return 0;
+  if (addr == 0)
+    return -1;
+  if (max > NPROC)
+    max = NPROC; // there can never be more than NPROC records
+
+  // Staging area in kernel memory; copyout() below may sleep, so the
+  // records are gathered first and copied out with no locks held.
+  info = (struct pinfo *)kalloc();
+  if (info == 0)
+    return -1;
+
+  // wait_lock protects pp->parent, and must be acquired before any
+  // p->lock (the same order that kwait() uses), so take it first.
+  // While we hold it a parent cannot be freed, so reading
+  // pp->parent->pid without the parent's own lock is safe. We never hold
+  // two p->locks at once, so no lock-order cycle with other p->locks.
+  acquire(&wait_lock);
+  for (pp = proc; pp < &proc[NPROC] && n < max; pp++) {
+    acquire(&pp->lock);
+    if (pp->state != UNUSED) {
+      // zero everything first so struct padding and the unused tail of
+      // name[] cannot leak kernel memory to user space.
+      memset(&info[n], 0, sizeof(info[n]));
+      info[n].pid = pp->pid;
+      info[n].ppid = pp->parent ? pp->parent->pid : 0; // init has no parent
+      info[n].state = (int)pp->state;
+      info[n].sz = pp->sz;
+      safestrcpy(info[n].name, pp->name, sizeof(info[n].name));
+      n++;
+    }
+    release(&pp->lock);
+  }
+  release(&wait_lock);
+
+  // No locks held now, so it is fine if copyout() blocks (page fault).
+  if (n > 0 &&
+      copyout(p->pagetable, p->sz, addr, (char *)info,
+              n * sizeof(struct pinfo)) < 0) {
+    kfree(info);
+    return -1;
+  }
+  kfree(info);
+  return n;
 }
 
 // Print a process listing to console.  For debugging.

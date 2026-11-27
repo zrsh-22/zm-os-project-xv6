@@ -110,3 +110,18 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+// int getprocs(struct pinfo *buf, int max);
+// Copy information about up to max in-use processes to the user buffer
+// buf. Returns the number of records written, or -1 on bad arguments.
+// All the real work (locking, copyout) is in kgetprocs() in proc.c.
+uint64
+sys_getprocs(void)
+{
+  uint64 buf; // user virtual address; NOT dereferenced here
+  int max;
+
+  argaddr(0, &buf);
+  argint(1, &max);
+  return kgetprocs(buf, max);
+}
