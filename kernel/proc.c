@@ -6,6 +6,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "pinfo.h"
+#include "sched.h"
 
 struct cpu cpus[NCPU];
 
@@ -52,6 +53,7 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  sched_init();
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -125,6 +127,7 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  sched_proc_init(p); // queue, timestamps, burst/confidence: no stale values
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -226,7 +229,9 @@ userinit(void)
 
   p->cwd = namei("/");
 
+  sched_system_proc(p); // init starts in queue 1
   p->state = RUNNABLE;
+  sched_make_runnable(p);
 
   release(&p->lock);
 }
@@ -290,6 +295,11 @@ kfork(void)
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
+  // The scheduling state is NOT inherited (allocproc gave np fresh
+  // values). The only exception: the child of init is the shell.
+  if (p == initproc)
+    sched_system_proc(np);
+
   pid = np->pid;
 
   release(&np->lock);
@@ -300,6 +310,7 @@ kfork(void)
 
   acquire(&np->lock);
   np->state = RUNNABLE;
+  sched_make_runnable(np);
   release(&np->lock);
 
   return pid;
@@ -419,6 +430,8 @@ kwait(uint64 addr)
   }
 }
 
+#if defined(SCHEDULER_RR)
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -470,6 +483,48 @@ scheduler(void)
   }
 }
 
+#elif defined(SCHEDULER_MLFQ)
+
+// MLFQ version of scheduler(): same structure, but the choice of the
+// next process is made by mlfq_pick() in mlfq.c. It returns with the
+// chosen process's p->lock held, which is handed over to the process
+// exactly as in the round robin version above.
+void
+scheduler(void)
+{
+  struct proc *p;
+  struct cpu *c = mycpu();
+
+  c->proc = 0;
+  for (;;) {
+    // See the comment in the RR version: enable interrupts briefly to
+    // avoid a deadlock, then disable them to avoid a race with wfi.
+    intr_on();
+    intr_off();
+
+    p = mlfq_pick();
+    if (p == 0) {
+      // nothing to run; stop running on this core until an interrupt.
+      asm volatile("wfi");
+      continue;
+    }
+
+    p->state = RUNNING;
+    c->proc = p;
+    swtch(&c->context, &p->context);
+
+    // Don't re-enable interrupts on release.
+    mycpu()->intena = 0;
+
+    // Process is done running for now. It should have changed its
+    // p->state before coming back.
+    c->proc = 0;
+    release(&p->lock);
+  }
+}
+
+#endif
+
 // Switch to scheduler.  Must hold only p->lock
 // and have changed proc->state. Saves and restores
 // intena because intena is a property of this
@@ -504,6 +559,7 @@ yield(void)
   struct proc *p = myproc();
   acquire(&p->lock);
   p->state = RUNNABLE;
+  sched_make_runnable(p);
   sched();
   release(&p->lock);
 }
@@ -589,6 +645,7 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+        sched_make_runnable(p);
       }
     }
     release(&p->lock);
@@ -613,6 +670,7 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
+        sched_make_runnable(p);
       }
       release(&p->lock);
       return 0;
@@ -669,6 +727,29 @@ either_copyin(void *dst, int user_src, uint64 src, uint64 len)
     memmove(dst, (char *)src, len);
     return 0;
   }
+}
+
+// Implementation of the setsjf system call: set the Q2 (approximate SJF)
+// burst time and confidence of process pid. Returns 0, or -1 if the
+// arguments are invalid or there is no such process.
+int
+ksetsjf(int pid, int burst, int conf)
+{
+  struct proc *p;
+
+  if (pid <= 0 || burst < 1 || conf < 0 || conf > 100)
+    return -1;
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->pid == pid) {
+      p->burst = burst;
+      p->conf = conf;
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
 }
 
 // ps (user/ps.c) turns pinfo.state back into text using the numeric
@@ -729,6 +810,10 @@ kgetprocs(uint64 addr, int max)
       info[n].state = (int)pp->state;
       info[n].sz = pp->sz;
       safestrcpy(info[n].name, pp->name, sizeof(info[n].name));
+      info[n].queue = pp->queue; // scheduling fields: p->lock protects them
+      info[n].wait_time = (int)pp->wait;
+      info[n].burst = pp->burst;
+      info[n].confidence = pp->conf;
       n++;
     }
     release(&pp->lock);

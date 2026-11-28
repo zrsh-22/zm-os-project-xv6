@@ -125,3 +125,18 @@ sys_getprocs(void)
   argint(1, &max);
   return kgetprocs(buf, max);
 }
+
+// int setsjf(int pid, int burst, int confidence);
+// Set the Q2 (approximate SJF) parameters of process pid: burst >= 1,
+// confidence 0..100. Returns 0 on success, -1 on bad arguments or if no
+// such process exists. Used by tests; it only stores the values.
+uint64
+sys_setsjf(void)
+{
+  int pid, burst, conf;
+
+  argint(0, &pid);
+  argint(1, &burst);
+  argint(2, &conf);
+  return ksetsjf(pid, burst, conf);
+}

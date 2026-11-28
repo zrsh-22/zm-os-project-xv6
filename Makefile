@@ -13,6 +13,7 @@ OBJS = \
   $K/main.o \
   $K/vm.o \
   $K/proc.o \
+  $K/mlfq.o \
   $K/swtch.o \
   $K/trampoline.o \
   $K/trap.o \
@@ -63,6 +64,24 @@ OBJDUMP = $(TOOLPREFIX)objdump
 # Deterministic builds.
 DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
 
+# Scheduler, chosen at build time:  make qemu SCHEDULER=RR|MLFQ  (default RR)
+# CFS is reserved for Part 3 and is rejected by kernel/sched.h for now.
+# Optional: AGING=<ticks> overrides AGING_THRESHOLD (default 800) so the
+# aging tests finish quickly; SCHED_DEBUG=1 prints every clock tick of the
+# running process.
+SCHEDULER ?= RR
+ifeq ($(filter $(SCHEDULER),RR MLFQ CFS),)
+$(error SCHEDULER must be RR, MLFQ or CFS (got '$(SCHEDULER)'))
+endif
+
+# The kernel objects do not depend on these settings in the eyes of make,
+# so throw them away when the settings change; this avoids a stale build
+# when switching SCHEDULER without "make clean".
+SCHED_CONFIG := $(SCHEDULER) aging=$(AGING) debug=$(SCHED_DEBUG)
+ifneq ($(shell cat .sched-config 2>/dev/null),$(SCHED_CONFIG))
+$(shell rm -f $K/*.o $K/*.d $K/kernel; echo '$(SCHED_CONFIG)' > .sched-config)
+endif
+
 CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += $(DETFLAGS)
 CFLAGS += -march=rv64gc
@@ -78,6 +97,13 @@ CFLAGS += -fno-builtin-strchr -fno-builtin-exit -fno-builtin-malloc -fno-builtin
 CFLAGS += -fno-builtin-free
 CFLAGS += -fno-builtin-memcpy -Wno-main
 CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
+CFLAGS += -DSCHEDULER_$(SCHEDULER)
+ifdef AGING
+CFLAGS += -DAGING_THRESHOLD=$(AGING)
+endif
+ifdef SCHED_DEBUG
+CFLAGS += -DSCHED_DEBUG
+endif
 CFLAGS += -I.
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
 
@@ -153,6 +179,7 @@ UPROGS=\
 	$U/_sync\
 	$U/_ps\
 	$U/_pstest\
+	$U/_mlfqtest\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
@@ -163,7 +190,7 @@ clean:
 	rm -f *.tex *.dvi *.idx *.aux *.log *.ind *.ilg \
 	*/*.o */*.d */*.asm */*.sym \
 	$K/kernel fs.img \
-	mkfs/mkfs .gdbinit \
+	mkfs/mkfs .gdbinit .sched-config \
         $U/usys.S \
 	$(UPROGS)
 

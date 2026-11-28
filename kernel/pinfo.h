@@ -17,6 +17,17 @@ struct pinfo {
   int state;     // numeric value of enum procstate (kernel/proc.h)
   uint64 sz;     // size of process memory (bytes)
   char name[16]; // process name (same size as struct proc's name)
+
+  // Scheduling information (Part 2, MLFQ).
+  int queue;      // MLFQ queue 1 (RR), 2 (SJF) or 3 (FCFS); 0 if the
+                  // kernel was not built with SCHEDULER=MLFQ
+  int wait_time;  // ticks spent RUNNABLE without running (drives aging)
+  int burst;      // Q2: estimated burst time (default SJF_DEFAULT_BURST)
+  int confidence; // Q2: confidence 0..100 (default SJF_DEFAULT_CONF)
 };
+
+// Scheduling constants shared by kernel and user programs.
+#define SJF_DEFAULT_BURST 2  // burst time of a new process
+#define SJF_DEFAULT_CONF  50 // confidence of a new process
 
 #endif

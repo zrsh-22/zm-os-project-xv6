@@ -101,4 +101,16 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  // Scheduling state (see kernel/sched.h). p->lock must be held when
+  // using these. Always present so that struct proc and struct pinfo do
+  // not depend on the SCHEDULER chosen at build time.
+  int queue;   // MLFQ queue (1..3); 0 when the scheduler is not MLFQ
+  uint qtime;  // tick at which p last entered its queue (FCFS order)
+  uint wait;   // ticks spent RUNNABLE since it last ran / was promoted
+  int qticks;  // clock ticks used in the current time slice
+  int burst;   // Q2 (SJF): estimated burst time
+  int conf;    // Q2 (SJF): confidence, 0..100
 };
+
+extern struct proc proc[NPROC]; // the process table (defined in proc.c)

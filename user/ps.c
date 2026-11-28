@@ -1,5 +1,8 @@
 // ps: list the processes known to the kernel, using the getprocs()
 // system call. Prints one row per process.
+//   Q     MLFQ queue (1 RR, 2 SJF, 3 FCFS), "-" if not running MLFQ
+//   WAIT  ticks spent RUNNABLE without running (drives aging)
+//   BURST, CONF  the Q2 (approximate SJF) parameters
 
 #include "kernel/param.h"
 #include "kernel/types.h"
@@ -64,6 +67,10 @@ printheader(void)
   col("PPID", 4);
   col("STATE", 8);
   col("SIZE", 7);
+  col("Q", 1);
+  col("WAIT", 5);
+  col("BURST", 5);
+  col("CONF", 4);
   printf("NAME\n");
 }
 
@@ -74,6 +81,13 @@ printproc(struct pinfo *pi)
   colnum(pi->ppid, 4);
   col(statename(pi->state), 8);
   colnum(pi->sz, 7);
+  if (pi->queue > 0) // 0: the kernel is not running the MLFQ scheduler
+    colnum(pi->queue, 1);
+  else
+    col("-", 1);
+  colnum(pi->wait_time, 5);
+  colnum(pi->burst, 5);
+  colnum(pi->confidence, 4);
   printf("%s\n", pi->name);
 }
 

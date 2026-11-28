@@ -2,7 +2,10 @@
 #include "param.h"
 #include "memlayout.h"
 #include "riscv.h"
+#include "spinlock.h"
+#include "proc.h"
 #include "defs.h"
+#include "sched.h"
 
 volatile static int started = 0;
 
@@ -15,6 +18,7 @@ main()
     printkinit();
     printk("\n");
     printk("xv6 kernel is booting\n");
+    printk("scheduler: %s\n", SCHEDULER_NAME);
     printk("\n");
     kinit();            // physical page allocator
     kvminit();          // create kernel page table

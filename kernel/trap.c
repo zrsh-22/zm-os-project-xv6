@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "sched.h"
 
 struct spinlock tickslock;
 uint ticks;
@@ -81,8 +82,9 @@ usertrap(void)
   if (killed(p))
     kexit(-1);
 
-  // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
+  // give up the CPU if this is a timer interrupt and the scheduler
+  // says the time slice is over (RR: always, as in original xv6).
+  if (which_dev == 2 && sched_should_yield())
     yield();
 
   prepare_return();
@@ -154,7 +156,7 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0)
+  if (which_dev == 2 && myproc() != 0 && sched_should_yield())
     yield();
 
   // the yield() may have caused some traps to occur,
@@ -169,6 +171,7 @@ clockintr()
   if (cpuid() == 0) {
     acquire(&tickslock);
     ticks++;
+    sched_tick(ticks); // MLFQ: waiting time and aging, once per tick
     wakeup(&ticks);
     release(&tickslock);
   }
