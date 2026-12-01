@@ -50,6 +50,9 @@ spin(int ticks)
 }
 
 // Run the real ps program so its table appears in the test output.
+// wait() returns for any child, and an exited (ZOMBIE) child of ours may
+// already be waiting, so keep waiting until it is ps that was reaped;
+// otherwise the ps output could appear after the line that follows.
 static void
 runps(void)
 {
@@ -60,7 +63,10 @@ runps(void)
     printf("pstest: exec ps failed\n");
     exit(1);
   }
-  wait(0);
+  int w;
+  do {
+    w = wait(0);
+  } while (w != pid && w >= 0);
 }
 
 // Test 1: the basic shape of the data.
@@ -99,41 +105,71 @@ test_basic(void)
   check(bad == 0, "no UNUSED records, valid fields, unique pids");
 }
 
+// Poll getprocs() until process pid reports the given state, for at most
+// maxticks ticks. Returns the last record seen for pid (0 if pid is not
+// listed); the caller checks its fields, so a state that is never reached
+// is still reported as a failure.
+//
+// Why polling: a process that is blocked in pause() is woken by every
+// clock tick (clockintr() calls wakeup(&ticks)) and is RUNNABLE for a
+// moment before it goes back to sleep, so a snapshot taken right after a
+// tick may legitimately see it RUNNABLE. A process blocked in read() on
+// a pipe is woken only by a write or close, so it stays SLEEPING.
+static struct pinfo *
+wait_for_state(int pid, int state, int maxticks)
+{
+  struct pinfo *p = 0;
+
+  for (int i = 0; i <= maxticks; i++) {
+    int n = getprocs(big, NPROC);
+    p = find(big, n, pid);
+    if (p && p->state == state)
+      return p;
+    pause(1);
+  }
+  return p;
+}
+
 // Test 2: parent/child relationships and states.
 static void
 test_hierarchy(void)
 {
-  int fds[2], me = getpid();
+  int fds[2], go[2], me = getpid();
   int c_sleep, c_gchild, c_busy, c_zombie, gpid = 0;
   struct pinfo *p;
   int n;
+  char c;
 
   printf("test_hierarchy\n");
-  pipe(fds);
+  pipe(fds); // child 1 tells us the grandchild's pid
+  pipe(go);  // sleepers block reading it until we close the write end
 
-  // child 1: sleeps; has a sleeping grandchild of its own
+  // child 1: blocks on go; has a blocked grandchild of its own
   c_gchild = fork();
   if (c_gchild == 0) {
     int g = fork();
     if (g == 0) {
-      pause(SPIN_TICKS);
+      close(go[1]);
+      read(go[0], &c, 1);
       exit(0);
     }
-    write(fds[1], &g, sizeof(g)); // tell the parent the grandchild's pid
-    pause(SPIN_TICKS);
+    close(go[1]);
+    write(fds[1], &g, sizeof(g));
+    read(go[0], &c, 1);
     wait(0);
     exit(0);
   }
-  // child 2: sleeps
+  // child 2: blocks on go
   c_sleep = fork();
   if (c_sleep == 0) {
-    pause(SPIN_TICKS);
+    close(go[1]);
+    read(go[0], &c, 1);
     exit(0);
   }
-  // child 3: computes (RUNNING or RUNNABLE)
+  // child 3: computes (RUNNING or RUNNABLE) for a long time
   c_busy = fork();
   if (c_busy == 0) {
-    spin(SPIN_TICKS);
+    spin(2 * SPIN_TICKS);
     exit(0);
   }
   // child 4: exits at once and stays a ZOMBIE until we wait for it
@@ -142,30 +178,32 @@ test_hierarchy(void)
     exit(0);
 
   read(fds[0], &gpid, sizeof(gpid)); // blocks until the grandchild exists
-  pause(5);                          // let everybody settle
 
-  n = getprocs(big, NPROC);
-  p = find(big, n, c_gchild);
+  p = wait_for_state(c_gchild, P_SLEEPING, 20);
   check(p && p->ppid == me && p->state == P_SLEEPING,
         "child with grandchild: ppid is us, SLEEPING");
-  p = find(big, n, gpid);
+  p = wait_for_state(gpid, P_SLEEPING, 20);
   check(p && p->ppid == c_gchild && p->state == P_SLEEPING,
         "grandchild: ppid is its parent, SLEEPING");
-  p = find(big, n, c_sleep);
+  p = wait_for_state(c_sleep, P_SLEEPING, 20);
   check(p && p->ppid == me && p->state == P_SLEEPING,
         "sleeping child: ppid is us, SLEEPING");
+  p = wait_for_state(c_zombie, P_ZOMBIE, 20);
+  check(p && p->ppid == me && p->state == P_ZOMBIE,
+        "exited child: ppid is us, ZOMBIE");
+
+  n = getprocs(big, NPROC);
   p = find(big, n, c_busy);
   check(p && p->ppid == me &&
           (p->state == P_RUNNING || p->state == P_RUNNABLE),
         "busy child: ppid is us, RUNNING or RUNNABLE");
-  p = find(big, n, c_zombie);
-  check(p && p->ppid == me && p->state == P_ZOMBIE,
-        "exited child: ppid is us, ZOMBIE");
 
   printf("--- output of ps while the children exist:\n");
   runps();
   printf("---\n");
 
+  close(go[1]); // release the blocked processes
+  close(go[0]);
   for (int i = 0; i < 4; i++)
     wait(0);
   close(fds[0]);

@@ -142,8 +142,8 @@ sched_should_yield(void)
   case MLFQ_SJF:
     yield_now = QUANTUM_SJF > 0 && used >= QUANTUM_SJF;
     break;
-  default: // MLFQ_FCFS: not preempted by the clock
-    yield_now = 0;
+  default: // MLFQ_FCFS: not preempted by the clock (unless FCFS_QUANTUM)
+    yield_now = FCFS_QUANTUM > 0 && used >= FCFS_QUANTUM;
     break;
   }
   release(&p->lock);

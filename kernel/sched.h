@@ -37,6 +37,17 @@
 // ticks. 0 would mean "run until it blocks" (no clock preemption).
 #define QUANTUM_SJF 1
 
+// Q3 (FCFS) time slice in ticks. The project text says the clock never
+// takes a queue-3 process off the CPU, so the default 0 means exactly
+// that. A value N > 0 (make ... FCFS_QUANTUM=N) makes queue 3 give up the
+// CPU after N ticks and re-enter at the back of the queue. It exists only
+// to run programs that need clock preemption between equal processes
+// (e.g. usertests on one CPU, where "killstatus" and "preempt" hang with
+// a queue-3 busy loop) and is NOT part of the specified MLFQ.
+#ifndef FCFS_QUANTUM
+#define FCFS_QUANTUM 0
+#endif
+
 // A process that stays RUNNABLE this many ticks without running is
 // promoted one queue up. Can be overridden: make ... AGING=100
 #ifndef AGING_THRESHOLD

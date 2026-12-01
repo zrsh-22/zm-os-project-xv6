@@ -68,7 +68,8 @@ DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
 # CFS is reserved for Part 3 and is rejected by kernel/sched.h for now.
 # Optional: AGING=<ticks> overrides AGING_THRESHOLD (default 800) so the
 # aging tests finish quickly; SCHED_DEBUG=1 prints every clock tick of the
-# running process.
+# running process. FCFS_QUANTUM=N lets queue 3 be preempted after N ticks
+# (not the specified behaviour; only to run usertests on one CPU).
 SCHEDULER ?= RR
 ifeq ($(filter $(SCHEDULER),RR MLFQ CFS),)
 $(error SCHEDULER must be RR, MLFQ or CFS (got '$(SCHEDULER)'))
@@ -77,7 +78,7 @@ endif
 # The kernel objects do not depend on these settings in the eyes of make,
 # so throw them away when the settings change; this avoids a stale build
 # when switching SCHEDULER without "make clean".
-SCHED_CONFIG := $(SCHEDULER) aging=$(AGING) debug=$(SCHED_DEBUG)
+SCHED_CONFIG := $(SCHEDULER) aging=$(AGING) debug=$(SCHED_DEBUG) fcfsq=$(FCFS_QUANTUM)
 ifneq ($(shell cat .sched-config 2>/dev/null),$(SCHED_CONFIG))
 $(shell rm -f $K/*.o $K/*.d $K/kernel; echo '$(SCHED_CONFIG)' > .sched-config)
 endif
@@ -103,6 +104,9 @@ CFLAGS += -DAGING_THRESHOLD=$(AGING)
 endif
 ifdef SCHED_DEBUG
 CFLAGS += -DSCHED_DEBUG
+endif
+ifdef FCFS_QUANTUM
+CFLAGS += -DFCFS_QUANTUM=$(FCFS_QUANTUM)
 endif
 CFLAGS += -I.
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)

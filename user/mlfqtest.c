@@ -1,26 +1,34 @@
 // mlfqtest: tests and demonstrations for the MLFQ scheduler (Part 2).
 //
 //   mlfqtest                 same as "basic" followed by "fcfs"   (seconds)
-//   mlfqtest basic           queue assignment, defaults, setsjf, waiting time
-//   mlfqtest fcfs  [cpus]    Q3 runs in arrival order
+//   mlfqtest basic [cpus]    queue assignment, defaults, setsjf, waiting time
+//   mlfqtest fcfs  [cpus]    Q3 runs in arrival order, and by its LAST entry
 //   mlfqtest aging [T] [cpus]  Q3 -> Q2 -> Q1 promotion after T ticks each,
 //                              waiting time reset, RR in Q1
-//   mlfqtest sjf   [T] [cpus]  Q2: lower burst time runs first (conf 80)
-//   mlfqtest conf  [T] [cpus]  Q2: low confidence delays the shortest job
+//   mlfqtest rr    [T] [cpus]  Q1 round robin: runs of 5 ticks (QUANTUM_RR)
+//   mlfqtest sjf   [T] [cpus]  Q2, confidence 100: strict shortest-burst order
+//   mlfqtest conf  [T] [cpus]  Q2: confidence 0 delays the shortest job;
+//                              confidence 50 is shown for information
 //
 // T is the aging threshold the kernel was built with (default 800; use
 // make ... AGING=100 for a quick run and pass 100 here). cpus is the
 // CPUS value of the run (default 1). The scenarios that need processes
-// to wait behind each other (fcfs, aging, sjf, conf) are only asserted
+// to wait behind each other (fcfs, aging, rr, sjf, conf) are only asserted
 // when cpus == 1; with more CPUs they still run and print what happened.
 //
 // Why a "hog" process is used: new processes start in queue 3, which is
 // first come first served and is not preempted by the clock. A process
-// that runs for 2.5 * T ticks therefore keeps the other queue-3 processes
+// that runs for a long time therefore keeps the other queue-3 processes
 // waiting long enough to be aged. The hog also acts as the observer: it
 // calls getprocs() while running (that never blocks) and prints the
 // timeline only at the very end, because blocking (e.g. on the console)
 // would let the next queue-3 process run.
+//
+// Measuring "work": work(ipt * n) is about n clock ticks of CPU, where
+// ipt (iterations per tick) is measured by calibrate(). Orders are taken
+// from the order of messages in a pipe, never from uptime() values: two
+// processes can finish within the same tick, and then a comparison of
+// tick numbers cannot tell which one finished first.
 //
 // Timing-dependent checks use generous bounds; see the report.
 
@@ -32,6 +40,7 @@
 #define QUANTUM_RR      5   // kernel/sched.h
 #define DEFAULT_AGING   800 // kernel/sched.h
 #define MAX_SAMPLES     16
+#define STATE_SLEEPING  2   // enum procstate (kernel/proc.h)
 
 static int failures;
 static int cpus = 1;
@@ -43,8 +52,9 @@ static struct pinfo tab[NPROC];
 struct rec { // what a victim reports through a pipe
   int idx;
   int pid;
-  int t_first, q_first, wait_first, burst_first;
+  int t_first, q_first, wait_first, burst_first, conf_first;
   int t_fin;
+  int rank; // position in which the record arrived (filled in by the parent)
 };
 
 struct sample { // one observation made by the hog
@@ -88,20 +98,29 @@ work(uint64 iters)
     x++;
 }
 
-// Busy-loop iterations per tick, measured over 3 ticks.
+// Busy-loop iterations per tick, measured over 3 ticks. The loop that is
+// timed must be the same kind of loop that work() runs: no system call
+// per iteration (uptime() is only read once per CHUNK iterations).
+// Counting iterations of a loop that calls uptime() every time would
+// give a number far too small, and work(ipt * n) would then take only a
+// small fraction of n ticks.
+#define CHUNK 100000
+
 static void
 calibrate(void)
 {
-  volatile uint64 x = 0;
+  uint64 iters = 0;
   int t0 = uptime();
   while (uptime() == t0)
     ;
   int start = uptime();
-  while (uptime() < start + 3)
-    x++;
-  ipt = x / 3;
-  if (ipt < 1000)
-    ipt = 1000;
+  while (uptime() < start + 3) {
+    work(CHUNK);
+    iters += CHUNK;
+  }
+  ipt = iters / 3;
+  if (ipt < CHUNK)
+    ipt = CHUNK;
 }
 
 // Spin for ticks clock ticks (CPU-bound, no blocking).
@@ -201,6 +220,14 @@ test_basic(void)
   printf("--- ps (the sleeping child is in queue 3; init and sh in 1):\n");
   runps();
   printf("---\n");
+
+  // The child has been blocked in read() all this time: waiting time
+  // counts only RUNNABLE ticks, so it must still be 0 after 20 more.
+  spin(20);
+  n = snapshot();
+  p = lookup(n, pid);
+  check(p != 0 && p->state == STATE_SLEEPING && p->wait_time == 0,
+        "a SLEEPING process does not accumulate waiting time");
   close(fds[0]);
   close(fds[1]);
   wait(&st);
@@ -286,6 +313,61 @@ test_fcfs(void)
   close(fds[1]);
 }
 
+// FCFS orders queue-3 processes by their LAST entry into the queue, not
+// by creation time. A, B, C are created in this order. A runs first and
+// blocks; B runs and wakes A up (A re-enters the queue behind C, which
+// has been waiting since its creation); so the completion order must be
+// B, C, A. Ordering by creation time would put A first.
+static void
+test_fcfs_reentry(void)
+{
+  int gate[2], res[2], pids[3], i, order[3];
+
+  printf("test_fcfs_reentry\n");
+  calibrate();
+  pipe(gate);
+  pipe(res);
+  for (i = 0; i < 3; i++) {
+    pids[i] = fork();
+    if (pids[i] == 0) {
+      char c = i;
+      char g = 'g';
+      if (i == 0) { // A: block at once, wait for B's signal
+        close(gate[1]);
+        read(gate[0], &g, 1);
+      } else if (i == 1) { // B: compute, wake A up, compute some more
+        work(ipt * 6);
+        write(gate[1], &g, 1);
+        work(ipt * 4);
+      } else { // C: compute
+        work(ipt * 3);
+      }
+      write(res[1], &c, 1);
+      exit(0);
+    }
+  }
+  for (i = 0; i < 3; i++)
+    wait(0);
+  for (i = 0; i < 3; i++) {
+    char c = -1;
+    read(res[0], &c, 1);
+    order[i] = c;
+  }
+  printf("  completion order (A=0 created first, B=1, C=2):");
+  for (i = 0; i < 3; i++)
+    printf(" %d", order[i]);
+  printf("\n");
+  if (cpus == 1)
+    check(order[0] == 1 && order[1] == 2 && order[2] == 0,
+          "FCFS uses the last queue entry: B, C, then A (re-entered later)");
+  else
+    printf("  (order is not asserted with %d CPUs)\n", cpus);
+  close(gate[0]);
+  close(gate[1]);
+  close(res[0]);
+  close(res[1]);
+}
+
 // ---- hog + victims scenarios -----------------------------------------------
 
 // Create the hog and nvict victims. hog_ticks is how long the hog runs.
@@ -331,59 +413,76 @@ hog_main(int hog_ticks, int ctl_fd, int smp_fd, int nvict)
 }
 
 static void
-victim_main(int idx, int work_ticks, int res_fd)
+victim_main(int idx, int work_ticks, int res_fd, int start_fd)
 {
   struct rec r;
+  char who = idx;
   int n = snapshot();
   struct pinfo *me = lookup(n, getpid());
 
+  write(start_fd, &who, 1); // message order = order of first dispatch
   r.idx = idx;
   r.pid = getpid();
   r.t_first = uptime();
   r.q_first = me ? me->queue : -1;
   r.wait_first = me ? me->wait_time : -1;
   r.burst_first = me ? me->burst : -1;
+  r.conf_first = me ? me->confidence : -1;
   work(ipt * work_ticks);
   r.t_fin = uptime();
-  write(res_fd, &r, sizeof(r));
+  write(res_fd, &r, sizeof(r)); // message order = order of completion
   exit(0);
 }
 
-// Run one scenario; fills recs[idx] and the hog's samples.
+// Run one scenario: a hog (queue 3, runs hog_ticks ticks and observes)
+// and nvict victims that wait behind it and are aged. Fills recs[idx]
+// (with .rank = completion order), start_order[] (victim indexes in the
+// order they were first dispatched) and the hog's samples; returns the
+// number of samples. If bursts is not null the parent sets each
+// victim's burst time and confidence with setsjf() before anything runs.
 static int
 scenario(int hog_ticks, int nvict, int work_ticks, int *bursts, int *confs,
-         struct rec *recs, struct sample *smp)
+         struct rec *recs, int *start_order, struct sample *smp)
 {
-  int ctl[2], res[2], smpp[2], i, ns = 0;
+  int ctl[2], res[2], smpp[2], strt[2], i, ns = 0;
 
   calibrate();
   pipe(ctl);
   pipe(res);
   pipe(smpp);
+  pipe(strt);
   if (fork() == 0)
     hog_main(hog_ticks, ctl[0], smpp[1], nvict);
   for (i = 0; i < nvict; i++) {
     vpid[i] = fork();
     if (vpid[i] == 0)
-      victim_main(i, work_ticks, res[1]);
+      victim_main(i, work_ticks, res[1], strt[1]);
   }
-  for (i = 0; i < nvict; i++)
-    if (bursts)
-      setsjf(vpid[i], bursts[i], confs[i]);
+  if (bursts)
+    for (i = 0; i < nvict; i++)
+      if (setsjf(vpid[i], bursts[i], confs[i]) != 0)
+        printf("mlfqtest: setsjf failed for pid %d\n", vpid[i]);
   write(ctl[1], vpid, sizeof(vpid)); // the hog starts when we block below
   for (i = 0; i < nvict + 1; i++)
     wait(0);
   read(smpp[0], &ns, sizeof(ns));
   read(smpp[0], smp, ns * sizeof(smp[0]));
   for (i = 0; i < nvict; i++) {
+    char who = -1;
+    read(strt[0], &who, 1);
+    start_order[i] = who;
+  }
+  for (i = 0; i < nvict; i++) {
     struct rec r;
     read(res[0], &r, sizeof(r));
+    r.rank = i;
     recs[r.idx] = r;
   }
   for (i = 0; i < 2; i++) {
     close(ctl[i]);
     close(res[i]);
     close(smpp[i]);
+    close(strt[i]);
   }
   return ns;
 }
@@ -393,11 +492,12 @@ test_aging(void)
 {
   struct rec recs[3];
   struct sample smp[MAX_SAMPLES];
+  int start_order[3];
   int ns, i;
 
   printf("test_aging (T=%d, hog runs %d ticks: wall time about %d s)\n", T,
          T * 5 / 2, T * 5 / 2 / 10);
-  ns = scenario(T * 5 / 2, 2, 40, 0, 0, recs, smp);
+  ns = scenario(T * 5 / 2, 2, 40, 0, 0, recs, start_order, smp);
 
   printf("  timeline seen by the hog (victims V1, V2 are RUNNABLE, waiting):\n");
   printf("  %8s  %-14s %-14s\n", "ticks", "V1 queue/wait", "V2 queue/wait");
@@ -444,41 +544,45 @@ test_aging(void)
 
 static const char *bname[3] = {"burst 2", "burst 8", "burst 20"};
 
+// One Q2 experiment: three victims with burst times 2, 8, 20 and the
+// given confidences, equal work, all promoted to queue 2 by the hog.
+//
+// The work of each victim is T/4 ticks, so that the whole experiment
+// (the others' work plus the time before they were dispatched) is
+// shorter than T: otherwise the victim that is starved on purpose would
+// be aged into queue 1 and the experiment would measure aging instead of
+// the queue-2 lottery.
+//
+// Returns the finishing order in order[] and the first-dispatch order in
+// first[] (victim indexes 0, 1, 2 = burst 2, 8, 20). Checks that the
+// kernel really holds the burst time and confidence that were set.
 static void
-test_q2(int conf_mode)
+q2_experiment(int *confs, int *order, int *first, int check_params)
 {
   struct rec recs[3];
   struct sample smp[MAX_SAMPLES];
   int bursts[3] = {2, 8, 20};
-  int confs[3] = {80, 80, 80};
-  int i, ns;
+  int start_order[3];
+  int work_ticks = T / 4 < 10 ? 10 : T / 4;
+  int i;
 
-  if (conf_mode) {
-    confs[0] = 0;
-    confs[1] = 100;
-    confs[2] = 100;
+  printf("  burst/conf = 2/%d, 8/%d, 20/%d; equal work (%d ticks); hog %d ticks\n",
+         confs[0], confs[1], confs[2], work_ticks, T + T / 4);
+  scenario(T + T / 4, 3, work_ticks, bursts, confs, recs, start_order, smp);
+
+  for (i = 0; i < 3; i++) {
+    order[recs[i].rank] = i;
+    first[i] = start_order[i];
   }
-  printf("test_%s (T=%d, hog runs %d ticks)\n", conf_mode ? "conf" : "sjf", T,
-         T + T / 4);
-  printf("  victims: burst/conf = 2/%d, 8/%d, 20/%d; equal work (60 ticks)\n",
-         confs[0], confs[1], confs[2]);
-  ns = scenario(T + T / 4, 3, 60, bursts, confs, recs, smp);
-  (void)ns;
-
-  int order[3] = {0, 1, 2};
   for (i = 0; i < 3; i++)
-    for (int j = i + 1; j < 3; j++)
-      if (recs[order[j]].t_fin < recs[order[i]].t_fin) {
-        int x = order[i];
-        order[i] = order[j];
-        order[j] = x;
-      }
+    printf("  %s conf %d: kernel had burst %d conf %d; first ran in q%d; "
+           "finished number %d\n",
+           bname[i], confs[i], recs[i].burst_first, recs[i].conf_first,
+           recs[i].q_first, recs[i].rank + 1);
+  printf("  first dispatch order:");
   for (i = 0; i < 3; i++)
-    printf("  %-9s conf %-3d: first ran in q%d at tick %d, finished at tick "
-           "%d\n",
-           bname[i], confs[i], recs[i].q_first, recs[i].t_first,
-           recs[i].t_fin);
-  printf("  finishing order:");
+    printf(" %s", bname[first[i]]);
+  printf("\n  finishing order:     ");
   for (i = 0; i < 3; i++)
     printf(" %s", bname[order[i]]);
   printf("\n");
@@ -487,14 +591,173 @@ test_q2(int conf_mode)
     printf("  (not asserted with %d CPUs)\n", cpus);
     return;
   }
-  check(recs[0].q_first == 2 && recs[1].q_first == 2 && recs[2].q_first == 2,
-        "all three were promoted to queue 2 (and not further)");
+  if (check_params) {
+    int ok = 1;
+    for (i = 0; i < 3; i++)
+      if (recs[i].burst_first != bursts[i] || recs[i].conf_first != confs[i])
+        ok = 0;
+    check(ok, "the kernel holds the burst times and confidences that were set");
+    check(recs[0].q_first == 2 && recs[1].q_first == 2 && recs[2].q_first == 2,
+          "all three were promoted to queue 2 when first dispatched");
+  }
+}
+
+static void
+test_q2(int conf_mode)
+{
+  int order[3], first[3];
+
   if (!conf_mode) {
-    check(order[0] == 0 && order[1] == 1 && order[2] == 2,
-          "confidence 80: shorter burst time finishes first (2, 8, 20)");
-  } else {
+    int confs[3] = {100, 100, 100};
+
+    printf("test_sjf (T=%d): confidence 100 means pure shortest-job-first\n",
+           T);
+    q2_experiment(confs, order, first, 1);
+    if (cpus == 1) {
+      check(first[0] == 0 && first[1] == 1 && first[2] == 2,
+            "dispatch order follows burst time: 2, 8, 20");
+      check(order[0] == 0 && order[1] == 1 && order[2] == 2,
+            "finishing order follows burst time: 2, 8, 20");
+    }
+    return;
+  }
+
+  int confs0[3] = {0, 100, 100};
+  printf("test_conf (T=%d): confidence 0 on the shortest job\n", T);
+  q2_experiment(confs0, order, first, 1);
+  if (cpus == 1) {
+    // The shortest job is passed over unless the draw is exactly 0
+    // (1 in 100 per decision), so burst 8 starts first and burst 2
+    // finishes last, with probability close to 1.
+    check(first[0] == 1, "burst 8 is dispatched first, not the shortest job");
     check(order[0] == 1 && order[1] == 2 && order[2] == 0,
-          "confidence 0 on the shortest job lets burst 8, then 20 go first");
+          "finishing order: 8, 20, then the shortest (2) last");
+  }
+
+  int confs50[3] = {50, 50, 50};
+  printf("test_conf (T=%d): confidence 50 (information only: the result is "
+         "random)\n",
+         T);
+  q2_experiment(confs50, order, first, 1);
+  if (cpus == 1)
+    printf("  With 50 each, burst 2 is chosen with probability 1/2, burst 8 "
+           "with 1/4 and\n  burst 20 (the last candidate) with 1/4 at every "
+           "decision.\n");
+}
+
+// ---- round robin in queue 1 --------------------------------------------------
+
+#define TRACE_LEN 160
+
+struct trace {
+  int idx;
+  int t0;                      // tick of the first run
+  unsigned char seen[TRACE_LEN]; // seen[i] = 1: this process ran in tick t0+i
+};
+
+static void
+rr_victim(int idx, int ticks_wanted, int fd, int start_fd)
+{
+  struct trace tr;
+  char who = idx;
+  int i, count = 0;
+
+  memset(&tr, 0, sizeof(tr));
+  write(start_fd, &who, 1);
+  tr.idx = idx;
+  tr.t0 = uptime();
+  // Run until this process has been seen in ticks_wanted different ticks.
+  while (count < ticks_wanted) {
+    i = uptime() - tr.t0;
+    if (i >= TRACE_LEN)
+      break;
+    if (!tr.seen[i]) {
+      tr.seen[i] = 1;
+      count++;
+    }
+    work(ipt / 50);
+  }
+  write(fd, &tr, sizeof(tr));
+  exit(0);
+}
+
+static void
+test_rr(void)
+{
+  struct trace tr[2];
+  int ctl[2], trc[2], strt[2], smpp[2], i, g;
+  int hog_ticks = T * 5 / 2;
+  int ticks_wanted = 30;
+
+  printf("test_rr (T=%d): two queue-1 processes; QUANTUM_RR = %d ticks\n", T,
+         QUANTUM_RR);
+  calibrate();
+  pipe(ctl);
+  pipe(trc);
+  pipe(strt);
+  pipe(smpp);
+  if (fork() == 0)
+    hog_main(hog_ticks, ctl[0], smpp[1], 2);
+  for (i = 0; i < 2; i++) {
+    vpid[i] = fork();
+    if (vpid[i] == 0)
+      rr_victim(i, ticks_wanted, trc[1], strt[1]);
+  }
+  write(ctl[1], vpid, sizeof(vpid));
+  for (i = 0; i < 3; i++)
+    wait(0);
+  for (i = 0; i < 2; i++) {
+    struct trace t;
+    read(trc[0], &t, sizeof(t));
+    tr[t.idx] = t;
+  }
+
+  // Timeline: one character per tick, 1 or 2 = which victim ran then.
+  int tmin = tr[0].t0 < tr[1].t0 ? tr[0].t0 : tr[1].t0;
+  int tmax = tmin;
+  for (i = 0; i < 2; i++)
+    for (g = 0; g < TRACE_LEN; g++)
+      if (tr[i].seen[g] && tr[i].t0 + g > tmax)
+        tmax = tr[i].t0 + g;
+  int len = tmax - tmin + 1;
+  char line[3 * TRACE_LEN + 1];
+  for (g = 0; g < len; g++) {
+    int a = tmin + g - tr[0].t0, b = tmin + g - tr[1].t0;
+    int ra = a >= 0 && a < TRACE_LEN && tr[0].seen[a];
+    int rb = b >= 0 && b < TRACE_LEN && tr[1].seen[b];
+    line[g] = ra && rb ? '*' : ra ? '1' : rb ? '2' : '.';
+  }
+  line[len] = 0;
+  printf("  ticks in which victim 1 / victim 2 ran (one character per tick):\n  %s\n",
+         line);
+
+  // Run lengths. The first and the last run may be cut short, so only
+  // the complete runs between the first and the last count.
+  int runs = 0, bad = 0, start = 0;
+  for (g = 1; g <= len; g++) {
+    if (g == len || line[g] != line[start]) {
+      int runlen = g - start;
+      if (start > 0 && g < len && line[start] != '.') {
+        runs++;
+        printf("  run of victim %c: %d tick(s)\n", line[start], runlen);
+        if (runlen < QUANTUM_RR - 1 || runlen > QUANTUM_RR + 1)
+          bad++;
+      }
+      start = g;
+    }
+  }
+  if (cpus != 1) {
+    printf("  (not asserted with %d CPUs)\n", cpus);
+  } else {
+    check(runs >= 4, "the two victims alternate several times (round robin)");
+    check(bad == 0, "every complete run lasts QUANTUM_RR (5) ticks, give or "
+                    "take one");
+  }
+  for (i = 0; i < 2; i++) {
+    close(ctl[i]);
+    close(trc[i]);
+    close(strt[i]);
+    close(smpp[i]);
   }
 }
 
@@ -507,10 +770,8 @@ main(int argc, char *argv[])
     T = atoi(argv[2]);
   if (argc > 3 && atoi(argv[3]) > 0)
     cpus = atoi(argv[3]);
-  if (strcmp(mode, "fcfs") == 0 && argc > 2)
-    cpus = atoi(argv[2]); // fcfs [cpus]
-  if (strcmp(mode, "basic") == 0 && argc > 2)
-    cpus = atoi(argv[2]); // basic [cpus]
+  if ((strcmp(mode, "fcfs") == 0 || strcmp(mode, "basic") == 0) && argc > 2)
+    cpus = atoi(argv[2]); // fcfs [cpus], basic [cpus]
 
   if (!is_mlfq())
     exit(0);
@@ -518,18 +779,22 @@ main(int argc, char *argv[])
   if (strcmp(mode, "quick") == 0) {
     test_basic();
     test_fcfs();
+    test_fcfs_reentry();
   } else if (strcmp(mode, "basic") == 0) {
     test_basic();
   } else if (strcmp(mode, "fcfs") == 0) {
     test_fcfs();
+    test_fcfs_reentry();
   } else if (strcmp(mode, "aging") == 0) {
     test_aging();
+  } else if (strcmp(mode, "rr") == 0) {
+    test_rr();
   } else if (strcmp(mode, "sjf") == 0) {
     test_q2(0);
   } else if (strcmp(mode, "conf") == 0) {
     test_q2(1);
   } else {
-    printf("usage: mlfqtest [basic|fcfs|aging|sjf|conf] [T] [cpus]\n");
+    printf("usage: mlfqtest [basic|fcfs|aging|rr|sjf|conf] [T] [cpus]\n");
     exit(1);
   }
 
