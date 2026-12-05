@@ -24,10 +24,22 @@ struct pinfo {
   int wait_time;  // ticks spent RUNNABLE without running (drives aging)
   int burst;      // Q2: estimated burst time (default SJF_DEFAULT_BURST)
   int confidence; // Q2: confidence 0..100 (default SJF_DEFAULT_CONF)
+
+  // Scheduling information (Part 3, CFS).
+  int nice;      // nice value, NICE_MIN..NICE_MAX (default 0)
+  int vruntime;  // virtual runtime in weighted ticks (CFS_SCALE units cut off)
 };
+
+// NOTE: struct pinfo is now 64 bytes, so NPROC records exactly fill the
+// one-page staging buffer of kgetprocs() (see the static assertion there).
+// The next field needs chunked copying in kgetprocs().
 
 // Scheduling constants shared by kernel and user programs.
 #define SJF_DEFAULT_BURST 2  // burst time of a new process
 #define SJF_DEFAULT_CONF  50 // confidence of a new process
+
+#define NICE_MIN  (-20) // highest priority (largest weight)
+#define NICE_MAX  19    // lowest priority (smallest weight)
+#define CFS_SCALE 1000  // vruntime fixed point: 1000 units = 1 weighted tick
 
 #endif

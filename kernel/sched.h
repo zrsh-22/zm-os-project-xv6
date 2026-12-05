@@ -10,7 +10,8 @@
 //   RR    scheduler() in proc.c (the original xv6 code); the hooks are
 //         the no-op inline functions in this file.
 //   MLFQ  scheduler() in proc.c, the policy and hooks in mlfq.c.
-//   CFS   (Part 3) would add kernel/cfs.c with the same hooks.
+//   CFS   scheduler() in proc.c (shared with MLFQ), the policy and hooks
+//         in cfs.c.
 // All hooks are called with the relevant p->lock held, except where noted.
 
 #ifndef SCHED_H
@@ -20,9 +21,6 @@
 
 #if (defined(SCHEDULER_RR) + defined(SCHEDULER_MLFQ) + defined(SCHEDULER_CFS)) != 1
 #error "define exactly one of SCHEDULER_RR, SCHEDULER_MLFQ, SCHEDULER_CFS (make SCHEDULER=...)"
-#endif
-#if defined(SCHEDULER_CFS)
-#error "SCHEDULER=CFS is not implemented yet (Part 3)"
 #endif
 
 // ---- constants (MLFQ) ------------------------------------------------
@@ -54,12 +52,24 @@
 #define AGING_THRESHOLD 800
 #endif
 
+// ---- constants (CFS) -------------------------------------------------
+
+#define CFS_NICE0_WEIGHT 1024 // weight of nice 0: the reference weight
+#define CFS_LATENCY      12   // L: scheduling period, in ticks
+#define CFS_MIN_GRAN     2    // minimum time slice, in ticks
+
+// Length of one clock tick in r_time() units. trap.c programs the timer
+// with r_time() + 1000000 and CFS charges CPU time in r_time() units.
+#define CFS_TICK_TIME 1000000
+
 // ---- scheduler name, shown at boot -----------------------------------
 
 #if defined(SCHEDULER_RR)
 #define SCHEDULER_NAME "RR"
 #elif defined(SCHEDULER_MLFQ)
 #define SCHEDULER_NAME "MLFQ"
+#elif defined(SCHEDULER_CFS)
+#define SCHEDULER_NAME "CFS"
 #endif
 
 // ---- hooks -------------------------------------------------------------
@@ -74,6 +84,11 @@ sched_init_fields(struct proc *p, int queue)
   p->qticks = 0;
   p->burst = SJF_DEFAULT_BURST;
   p->conf = SJF_DEFAULT_CONF;
+  p->nice = 0;
+  p->weight = CFS_NICE0_WEIGHT; // weight of nice 0
+  p->vruntime = 0;
+  p->cfs_start = 0;
+  p->slice = 0;
 }
 
 #if defined(SCHEDULER_RR)
@@ -83,6 +98,7 @@ static inline void sched_proc_init(struct proc *p) { sched_init_fields(p, 0); }
 static inline void sched_system_proc(struct proc *p) {}
 static inline void sched_make_runnable(struct proc *p) {}
 static inline void sched_tick(uint now) {}
+static inline void sched_stopped(struct proc *p) {}
 // Original xv6: every clock tick ends the time slice.
 static inline int sched_should_yield(void) { return 1; }
 
@@ -95,6 +111,20 @@ void sched_make_runnable(struct proc *p); // p is becoming RUNNABLE
 void sched_tick(uint now);       // once per clock tick (aging)
 int sched_should_yield(void);    // timer interrupt on a running process
 struct proc *mlfq_pick(void);    // used by scheduler()
+static inline void sched_stopped(struct proc *p) {}
+#define sched_pick mlfq_pick
+
+#elif defined(SCHEDULER_CFS)
+
+void sched_init(void);                   // once, from procinit()
+void sched_proc_init(struct proc *p);    // allocproc(): nice 0, vruntime 0
+static inline void sched_system_proc(struct proc *p) {}
+void sched_make_runnable(struct proc *p); // vruntime = max(vruntime, min)
+static inline void sched_tick(uint now) {}
+int sched_should_yield(void);    // timer interrupt: charge time, slice over?
+void sched_stopped(struct proc *p); // p just stopped running: charge time
+struct proc *cfs_pick(void);     // used by scheduler()
+#define sched_pick cfs_pick
 
 #endif
 

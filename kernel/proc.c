@@ -483,12 +483,13 @@ scheduler(void)
   }
 }
 
-#elif defined(SCHEDULER_MLFQ)
+#elif defined(SCHEDULER_MLFQ) || defined(SCHEDULER_CFS)
 
-// MLFQ version of scheduler(): same structure, but the choice of the
-// next process is made by mlfq_pick() in mlfq.c. It returns with the
-// chosen process's p->lock held, which is handed over to the process
-// exactly as in the round robin version above.
+// MLFQ and CFS version of scheduler(): same structure as above, but the
+// choice of the next process is made by sched_pick() (mlfq_pick() in
+// mlfq.c or cfs_pick() in cfs.c). It returns with the chosen process's
+// p->lock held, which is handed over to the process exactly as in the
+// round robin version above.
 void
 scheduler(void)
 {
@@ -502,7 +503,7 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    p = mlfq_pick();
+    p = sched_pick();
     if (p == 0) {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
@@ -519,6 +520,7 @@ scheduler(void)
     // Process is done running for now. It should have changed its
     // p->state before coming back.
     c->proc = 0;
+    sched_stopped(p); // CFS: charge the last piece of CPU time
     release(&p->lock);
   }
 }
@@ -752,6 +754,30 @@ ksetsjf(int pid, int burst, int conf)
   return -1;
 }
 
+// Implementation of the setnice system call: set nice and the weight
+// that goes with it. Returns 0, or -1 if nice is out of range or there is
+// no process pid. The new weight is used from the next time CPU time is
+// charged to the process; a running process keeps its current slice.
+int
+ksetnice(int pid, int nice)
+{
+  struct proc *p;
+
+  if (pid <= 0 || nice < NICE_MIN || nice > NICE_MAX)
+    return -1;
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->pid == pid) {
+      p->nice = nice;
+      p->weight = nice_to_weight(nice);
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
 // ps (user/ps.c) turns pinfo.state back into text using the numeric
 // values of enum procstate, so keep the two in sync.
 _Static_assert(UNUSED == 0 && USED == 1 && SLEEPING == 2 && RUNNABLE == 3 &&
@@ -814,6 +840,8 @@ kgetprocs(uint64 addr, int max)
       info[n].wait_time = (int)pp->wait;
       info[n].burst = pp->burst;
       info[n].confidence = pp->conf;
+      info[n].nice = pp->nice;
+      info[n].vruntime = (int)(pp->vruntime / CFS_SCALE);
       n++;
     }
     release(&pp->lock);
@@ -833,7 +861,9 @@ kgetprocs(uint64 addr, int max)
 
 // Print a process listing to console.  For debugging.
 // Runs when user types ^P on console.
-// No lock to avoid wedging a stuck machine further.
+// Each process's fields are read under its p->lock (lock order: the
+// console lock, which the caller holds, then p->lock, as in sleep()) and
+// printed after releasing it.
 void
 procdump(void)
 {
@@ -849,16 +879,37 @@ procdump(void)
   };
   struct proc *p;
   char *state;
+  char name[sizeof(p->name)];
+  int pid, st;
+  int nice;
+  uint64 vruntime;
 
   printk("\n");
   for (p = proc; p < &proc[NPROC]; p++) {
-    if (p->state == UNUSED)
+    acquire(&p->lock);
+    st = p->state;
+    pid = p->pid;
+    nice = p->nice;
+    vruntime = p->vruntime;
+    safestrcpy(name, p->name, sizeof(name));
+    release(&p->lock);
+
+    if (st == UNUSED)
       continue;
-    if (p->state >= 0 && p->state < NELEM(states) && states[p->state])
-      state = states[p->state];
+    if (st >= 0 && st < NELEM(states) && states[st])
+      state = states[st];
     else
       state = "???";
-    printk("%d %s %s", p->pid, state, p->name);
+    printk("%d %s %s", pid, state, name);
+#ifdef SCHEDULER_CFS
+    // vruntime in weighted ticks with 3 decimals (printk has no %03d)
+    printk(" nice=%d vruntime=%ld.%d%d%d", nice, (long)(vruntime / CFS_SCALE),
+           (int)(vruntime % CFS_SCALE / 100), (int)(vruntime % 100 / 10),
+           (int)(vruntime % 10));
+#else
+    (void)nice; // only shown when the CFS scheduler is selected
+    (void)vruntime;
+#endif
     printk("\n");
   }
 }

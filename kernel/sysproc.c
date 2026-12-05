@@ -140,3 +140,17 @@ sys_setsjf(void)
   argint(2, &conf);
   return ksetsjf(pid, burst, conf);
 }
+
+// int setnice(int pid, int nice);
+// Set the nice value of process pid (NICE_MIN..NICE_MAX) and the weight
+// derived from it. Returns 0 on success, -1 if pid does not exist or nice
+// is out of range. Takes effect at the next CFS scheduling decision.
+uint64
+sys_setnice(void)
+{
+  int pid, nice;
+
+  argint(0, &pid);
+  argint(1, &nice);
+  return ksetnice(pid, nice);
+}

@@ -3,6 +3,8 @@
 //   Q     MLFQ queue (1 RR, 2 SJF, 3 FCFS), "-" if not running MLFQ
 //   WAIT  ticks spent RUNNABLE without running (drives aging)
 //   BURST, CONF  the Q2 (approximate SJF) parameters
+//   NICE  nice value (-20..19); VRT  CFS virtual runtime, in weighted
+//         ticks (only advances when the kernel runs SCHEDULER=CFS)
 
 #include "kernel/param.h"
 #include "kernel/types.h"
@@ -60,6 +62,27 @@ colnum(uint64 v, int width)
   col(&buf[i], width);
 }
 
+// Like colnum() for a value that may be negative (nice).
+static void
+colint(int v, int width)
+{
+  if (v < 0) {
+    char buf[24];
+    int i = sizeof(buf) - 1;
+    uint64 u = -(long)v;
+
+    buf[i] = '\0';
+    do {
+      buf[--i] = '0' + u % 10;
+      u /= 10;
+    } while (u != 0);
+    buf[--i] = '-';
+    col(&buf[i], width);
+  } else {
+    colnum(v, width);
+  }
+}
+
 static void
 printheader(void)
 {
@@ -71,6 +94,8 @@ printheader(void)
   col("WAIT", 5);
   col("BURST", 5);
   col("CONF", 4);
+  col("NICE", 4);
+  col("VRT", 5);
   printf("NAME\n");
 }
 
@@ -88,6 +113,8 @@ printproc(struct pinfo *pi)
   colnum(pi->wait_time, 5);
   colnum(pi->burst, 5);
   colnum(pi->confidence, 4);
+  colint(pi->nice, 4);
+  colnum(pi->vruntime, 5);
   printf("%s\n", pi->name);
 }
 

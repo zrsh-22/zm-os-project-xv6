@@ -111,6 +111,15 @@ struct proc {
   int qticks;  // clock ticks used in the current time slice
   int burst;   // Q2 (SJF): estimated burst time
   int conf;    // Q2 (SJF): confidence, 0..100
+
+  // CFS state (Part 3); p->lock protects these. nice and weight exist in
+  // every build (setnice works everywhere) but only CFS uses them.
+  int nice;         // NICE_MIN..NICE_MAX, default 0
+  int weight;       // from nice, see nice_to_weight() in cfs.c
+  uint64 vruntime;  // virtual runtime, CFS_SCALE units per weighted tick
+  uint64 cfs_start; // r_time() at the last CPU-time accounting point
+  int slice;        // time slice in ticks granted at the last dispatch
+                    // (ticks used so far are counted in qticks)
 };
 
 extern struct proc proc[NPROC]; // the process table (defined in proc.c)

@@ -14,6 +14,7 @@ OBJS = \
   $K/vm.o \
   $K/proc.o \
   $K/mlfq.o \
+  $K/cfs.o \
   $K/swtch.o \
   $K/trampoline.o \
   $K/trap.o \
@@ -64,8 +65,7 @@ OBJDUMP = $(TOOLPREFIX)objdump
 # Deterministic builds.
 DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
 
-# Scheduler, chosen at build time:  make qemu SCHEDULER=RR|MLFQ  (default RR)
-# CFS is reserved for Part 3 and is rejected by kernel/sched.h for now.
+# Scheduler, chosen at build time:  make qemu SCHEDULER=RR|MLFQ|CFS  (default RR)
 # Optional: AGING=<ticks> overrides AGING_THRESHOLD (default 800) so the
 # aging tests finish quickly; SCHED_DEBUG=1 prints every clock tick of the
 # running process. FCFS_QUANTUM=N lets queue 3 be preempted after N ticks
@@ -184,6 +184,7 @@ UPROGS=\
 	$U/_ps\
 	$U/_pstest\
 	$U/_mlfqtest\
+	$U/_cfstest\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
