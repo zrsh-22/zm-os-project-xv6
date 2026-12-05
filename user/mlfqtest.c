@@ -731,13 +731,21 @@ test_rr(void)
   printf("  ticks in which victim 1 / victim 2 ran (one character per tick):\n  %s\n",
          line);
 
-  // Run lengths. The first and the last run may be cut short, so only
-  // the complete runs between the first and the last count.
-  int runs = 0, bad = 0, start = 0;
-  for (g = 1; g <= len; g++) {
-    if (g == len || line[g] != line[start]) {
+  // Run lengths. The first run may be cut short, and the interleaving
+  // ends when the first victim finishes: in that tick both victims are
+  // seen ('*'), because one exits and the other is dispatched within the
+  // same tick. So only the complete runs before the first '*' (or the end)
+  // count, and the run that touches it is not counted.
+  int end = len, runs = 0, bad = 0, start = 0;
+  for (g = 0; g < len; g++)
+    if (line[g] == '*') {
+      end = g;
+      break;
+    }
+  for (g = 1; g <= end; g++) {
+    if (g == end || line[g] != line[start]) {
       int runlen = g - start;
-      if (start > 0 && g < len && line[start] != '.') {
+      if (start > 0 && g < end && line[start] != '.') {
         runs++;
         printf("  run of victim %c: %d tick(s)\n", line[start], runlen);
         if (runlen < QUANTUM_RR - 1 || runlen > QUANTUM_RR + 1)
